@@ -68,6 +68,7 @@ GAP_MIN_SEC = 90             #  ...but never flag a gap shorter than this
 OFFLINE_FACTOR = 2.5          # show "Offline" (daylight only) after ~this many missed messages
 OFFLINE_MIN_SEC = 120
 HISTORY_RETENTION_DAYS = 14
+MAX_READING_AGE_SEC = 6 * 3600  # payload timestamps older than this mean a wrong Pi clock
 HISTORY_MIN_REWRITE_SEC = 300  # history page is large; rewrite it at most this often
 TREND_RANGES = (("4h", "4 h", 4), ("24h", "24 h", 24), ("14d", "2 weeks", 14 * 24))  # (id, label, hours)
 TREND_DEFAULT = "24h"        # which range is shown before the reader picks one
@@ -217,13 +218,34 @@ def init_db():
     print(f"✓ DB ready: {WEATHER_DB}")
 
 
-def store_reading(data, recv_time):
-    """Insert one raw reading and prune anything past the retention window."""
+def reading_time(data, arrival):
+    """(epoch, from_pi): when a reading was taken. Backlogs arrive late, so use the
+    payload's timestamp. The Pi has no RTC and boots with last evening's clock
+    until NTP syncs, so an implausible timestamp falls back to arrival time."""
+    try:
+        ts = int(data.get("timestamp"))
+    except (TypeError, ValueError, OverflowError):
+        return int(arrival), False
+    if arrival - MAX_READING_AGE_SEC <= ts <= arrival + 60:
+        return ts, True
+    return int(arrival), False
+
+
+def store_reading(data, arrival):
+    """Insert one raw reading and prune anything past the retention window.
+
+    The recv_time column holds reading_time(), not arrival; its name predates that.
+    """
+    when, from_pi = reading_time(data, arrival)
     row = {k: data.get(k) for k in ALL_KEYS}
-    row["recv_time"] = int(recv_time)
     placeholders = ", ".join(f":{k}" for k in ["recv_time"] + ALL_KEYS)
     cutoff = int(time.time() - HISTORY_RETENTION_DAYS * 86400)
     with _connect() as conn:
+        # Arrival times collide when a backlog lands within one second.
+        while not from_pi and conn.execute(
+                "SELECT 1 FROM readings WHERE recv_time = ?", (when,)).fetchone():
+            when += 1
+        row["recv_time"] = when
         conn.execute(
             f'INSERT OR REPLACE INTO readings '
             f'(recv_time, {", ".join(ALL_KEYS)}) VALUES ({placeholders})',
