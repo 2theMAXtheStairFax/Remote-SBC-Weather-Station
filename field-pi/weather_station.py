@@ -354,12 +354,6 @@ def send_mqtt_data(mqtt_client, sensor, battery_data):
     if mqtt_client is None:
         return
 
-    # Don't queue while offline: the receiver timestamps on arrival, so a
-    # flushed backlog would be stored as current readings.
-    if not mqtt_client.is_connected():
-        print("MQTT offline - reading not sent")
-        return
-
     try:
         payload = json.dumps(data)
         result = mqtt_client.publish(MQTT_TOPIC, payload, qos=1)
