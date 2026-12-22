@@ -82,7 +82,7 @@ sudo systemctl enable --now weather-station
 sudo systemctl status weather-station
 ```
 
-`Restart=always` keeps the station running after reboots and crashes — important for an unattended deployment.
+`Restart=always` keeps the station running after reboots and crashes — important for an unattended deployment. It is also required for fault recovery: `weather_station.py` deliberately exits on a sensor read failure or a 2-minute stall and relies on systemd to restart it.
 
 ## Server side — MQTT → HTML receiver
 

@@ -1,6 +1,9 @@
 import time
 import datetime
+import functools
 import os
+import threading
+import traceback
 import weatherhat
 import st7789
 from PIL import Image, ImageDraw, ImageFont
@@ -9,6 +12,9 @@ import paho.mqtt.client as mqtt
 import json
 import minimalmodbus
 import serial
+
+# Unbuffered so journalctl shows the last lines before a freeze or crash.
+print = functools.partial(print, flush=True)
 
 # Configuration
 HTML_PATH = "/var/www/html/index.html"
@@ -21,6 +27,7 @@ HTML_UPDATE_INTERVAL = 10.0    # seconds
 DISPLAY_UPDATE_INTERVAL = 0.5  # seconds (for display refresh)
 DISPLAY_TIMEOUT = 10.0         # seconds - auto turn off display after inactivity
 MQTT_UPDATE_INTERVAL = 30.0    # seconds - send data via MQTT
+WATCHDOG_TIMEOUT = 120.0       # seconds without a good sensor read before forcing a restart
 
 # MQTT Configuration — loaded from mqtt_config.py (not committed).
 # Copy field-pi/mqtt_config.example.py → mqtt_config.py next to this script and fill in your details.
@@ -235,16 +242,48 @@ def read_epever_data(controller):
         }
 
 
+last_good_read = time.monotonic()
+
+
+def die(reason):
+    """Exit so systemd restarts us. os._exit because weatherhat's non-daemon
+    poll thread keeps a normal exit from ever finishing."""
+    print(f"FATAL: {reason} - exiting for restart")
+    os._exit(1)
+
+
+def watchdog():
+    while True:
+        time.sleep(5)
+        stalled = time.monotonic() - last_good_read
+        if stalled > WATCHDOG_TIMEOUT:
+            die(f"no sensor read for {stalled:.0f}s")
+
+
+def on_thread_crash(args):
+    traceback.print_exception(args.exc_type, args.exc_value, args.exc_traceback)
+    die("background thread crashed")
+
+
+def on_mqtt_connect(client, userdata, flags, rc):
+    print(f"MQTT connected to {MQTT_BROKER}" if rc == 0 else f"MQTT connection refused: {rc}")
+
+
+def on_mqtt_disconnect(client, userdata, rc):
+    print(f"MQTT disconnected (code {rc})")
+
+
 def connect_mqtt():
-    """Connect to MQTT broker."""
+    """Start the MQTT client; it connects and reconnects in the background."""
     try:
         client = mqtt.Client(MQTT_CLIENT_ID)
-        client.connect(MQTT_BROKER, MQTT_PORT, 60)
+        client.on_connect = on_mqtt_connect
+        client.on_disconnect = on_mqtt_disconnect
+        client.connect_async(MQTT_BROKER, MQTT_PORT, 60)
         client.loop_start()
-        print(f"MQTT connected to {MQTT_BROKER}")
         return client
     except Exception as e:
-        print(f"MQTT connection failed: {e}")
+        print(f"MQTT setup failed: {e}")
         return None
 
 
@@ -315,12 +354,18 @@ def send_mqtt_data(mqtt_client, sensor, battery_data):
     if mqtt_client is None:
         return
 
+    # Don't queue while offline: the receiver timestamps on arrival, so a
+    # flushed backlog would be stored as current readings.
+    if not mqtt_client.is_connected():
+        print("MQTT offline - reading not sent")
+        return
+
     try:
         payload = json.dumps(data)
         result = mqtt_client.publish(MQTT_TOPIC, payload, qos=1)
 
         if result.rc == mqtt.MQTT_ERR_SUCCESS:
-            print(f"MQTT sent: {len(payload)} bytes - Temp: {data['temp_f']:.1f}°F, Battery: {data['battery_voltage']:.2f}V, Solar: {data['solar_power']:.1f}W")
+            print(f"MQTT queued: {len(payload)} bytes - Temp: {data['temp_f']:.1f}°F, Battery: {data['battery_voltage']:.2f}V, Solar: {data['solar_power']:.1f}W")
         else:
             print(f"MQTT send failed with code: {result.rc}")
 
@@ -492,12 +537,16 @@ def write_html(sensor, battery_data, path):
 
 def main():
     """Main loop to update sensor, display, and HTML file."""
+    global last_good_read
+    mqtt_client = None
+    threading.excepthook = on_thread_crash
+    threading.Thread(target=watchdog, daemon=True).start()
     current_page = 0
     last_sensor_update = 0
     last_html_update = 0
     last_display_update = 0
     last_mqtt_update = 0
-    last_activity_time = time.time()
+    last_activity_time = time.monotonic()
     display_on = True
     showing_battery = False
 
@@ -593,11 +642,18 @@ def main():
 
         while True:
             try:
-                current_time = time.time()
+                current_time = time.monotonic()
 
                 # Update sensor readings periodically
                 if current_time - last_sensor_update >= SENSOR_UPDATE_INTERVAL:
-                    sensor.update(interval=1.0)
+                    # weatherhat never releases its lock if a read fails, so
+                    # retrying would block forever. Restart instead.
+                    try:
+                        sensor.update(interval=1.0)
+                    except Exception:
+                        traceback.print_exc()
+                        die("sensor read failed")
+                    last_good_read = time.monotonic()
 
                     # Update battery data if available
                     if battery_available:
@@ -707,14 +763,13 @@ def main():
                 break
             except Exception as e:
                 print(f"Error in main loop: {e}")
-                import traceback
                 traceback.print_exc()
                 time.sleep(1.0)
 
     except Exception as e:
         print(f"Failed to initialize: {e}")
-        import traceback
         traceback.print_exc()
+        die("initialization failed")
     finally:
         try:
             if mqtt_client:
@@ -732,3 +787,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    os._exit(0)

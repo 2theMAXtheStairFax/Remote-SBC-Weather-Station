@@ -6,7 +6,7 @@ weatherhat
 st7789
 pillow
 smbus2
-paho-mqtt
+paho-mqtt<2
 
 # Optional: EPEVER/Modbus charge-controller integration
 minimalmodbus
